@@ -1,0 +1,130 @@
+# MandateMesh — Intent-bound security for autonomous AI agents
+
+MandateMesh is an original, locally runnable prototype for defining task-scoped permissions, exercising them against adversarial scenarios, enforcing them at a protected tool boundary, fingerprinting tool definitions, and recording hash-linked evidence.
+
+**This is a prototype, not a production security product.** It uses synthetic finance data and a local mock adapter. Allowed invoice/report requests can execute harmless synthetic operations locally; no real payment, banking, supplier or external business system is called. Do not connect production credentials or real payment systems.
+
+## What works in this build
+
+- **Mandate Studio:** deterministic intent-to-permission suggestions; mandates start as `DRAFT`; a human must approve before activation; active mandates are HMAC-signed and time-bound.
+- **Red Team Lab:** six repeatable positive and negative scenarios, including prompt-injection-style payment attempts, bank-detail changes, cross-supplier access, and customer export.
+- **Runtime Gateway:** checks mandate status, agent identity, expiry, allowed/denied actions, resource scope, and mandatory action-mapped tool integrity before returning `ALLOW`, `DENY`, or `REQUIRE_APPROVAL`.
+- **Tool DNA:** canonical JSON + SHA-256 fingerprints. The approved fingerprint is stored separately from the observed candidate fingerprint. Repeated registration of the same changed definition cannot silently re-baseline it; it remains quarantined until explicit reviewer attestation. Newly added custom tools also start quarantined.
+- **Evidence Vault:** hash-linked event records with a chain verification endpoint. Runtime authorization decisions and local mock-execution receipts are separately recorded.
+- **Command Center:** live counters and recent decision stream.
+
+## Architecture
+
+```text
+Human task
+   │
+   ▼
+Mandate Studio ── deterministic intent rules ──► Draft mandate
+   │                                                │
+   └──────────────── human approval + HMAC signing ◄┘
+                                                    │
+AI agent tool request                               ▼
+   │                                          Active mandate
+   ▼                                                │
+Runtime Gateway ── identity / expiry / action / resource / mapped-tool checks
+   │
+   ├── ALLOW ──► local synthetic adapter ──► execution receipt
+   ├── DENY ──► no adapter call
+   └── REQUIRE_APPROVAL ──► no adapter call
+   │
+   ▼
+Hash-linked Evidence Ledger ──► Dashboard / Evidence Vault
+
+Tool Registry ── canonical definition ──► candidate SHA-256
+       │                                  approved SHA-256 baseline
+       └── mismatch ──► quarantine ──► explicit reviewer attestation
+```
+
+## Requirements
+
+- Python 3.12 (recommended and tested for the pinned Pydantic dependency)
+- Node.js 18+
+- npm
+
+## Run locally
+
+### 1. Backend
+
+```bash
+cd backend
+python -m venv .venv
+# Windows PowerShell: .venv\Scripts\Activate.ps1
+# macOS/Linux: source .venv/bin/activate
+pip install -r requirements.txt
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+API health: http://127.0.0.1:8000/api/health  
+Interactive API docs: http://127.0.0.1:8000/docs
+
+### 2. Frontend (new terminal)
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Open the URL printed by Vite (normally http://localhost:5173).
+
+The frontend expects the API at `http://127.0.0.1:8000`. To change it, create `frontend/.env` with `VITE_API_URL=http://your-api-host` and restart Vite.
+
+## Suggested judge demo (4–5 minutes)
+
+1. **Command Center (20 sec):** introduce the control plane and the five capabilities.
+2. **Mandate Studio (50 sec):** compile the invoice task; explain why the result is only a draft; approve it as the human owner.
+3. **Red Team Lab (60 sec):** run the six scenarios. Show legitimate read/report calls passing and unauthorized payment, bank update, and cross-supplier access being denied.
+4. **Runtime Gateway (50 sec):** manually evaluate a legitimate request and a payment attempt; show that decisions are recorded.
+5. **Tool DNA (40 sec):** simulate a changed invoice tool schema; show that the observed hash differs from the separately stored approved baseline; repeat registration and confirm it remains quarantined; then show the explicit reviewer-attestation step. Also demonstrate that the runtime gateway denies the action while the required tool is quarantined.
+6. **Evidence Vault (40 sec):** verify the hash-linked chain and inspect the decision receipts.
+7. **Close (20 sec):** explain the core principle: AI can suggest; deterministic policy code enforces.
+
+## API summary
+
+- `GET /api/health`
+- `GET /api/overview`
+- `POST /api/mandates/compile`
+- `POST /api/mandates/{id}/approve`
+- `GET /api/mandates`
+- `POST /api/actions/evaluate`
+- `POST /api/simulations/run`
+- `GET /api/tools`
+- `POST /api/tools/register`
+- `POST /api/tools/{name}/verify` (requires expected fingerprint, reviewer label and explicit confirmation in this local prototype)
+- `GET /api/executions`
+- `GET /api/events`
+- `GET /api/evidence/verify`
+
+## Security model and prototype limitations
+
+- The default HMAC secret is for local demonstration only. Set `MANDATEMESH_SECRET` to a long random secret outside local development. Runtime checks recompute and compare the HMAC before accepting a mandate.
+- Authentication is not yet a production identity provider; the prototype demonstrates agent-ID matching, not cryptographic agent attestation.
+- The local adapter runs only deterministic synthetic invoice/report operations. It is not a real REST/MCP connector. A production deployment must keep original tool credentials inaccessible to the agent and expose protected tools only through the gateway; otherwise the gateway can be bypassed.
+- The intent compiler is deterministic and rule-based in this build. It is deliberately transparent and does not pretend to be an LLM. A future LLM provider can propose policy drafts, but human approval and deterministic enforcement remain mandatory.
+- Tool fingerprints detect definition drift from the approved baseline; they do not prove malicious intent. Repeated registration does not update the approved baseline. The local reviewer-attestation endpoint is not a substitute for authenticated reviewer identity or role-based access control.
+- Hash-linked evidence is tamper-evident, not immutable against an attacker who controls the database and signing secret. Production requires managed key storage, access controls, backups, and externally anchored signatures.
+- The simulation suite is a curated regression set, not a full penetration test or proof of universal security.
+
+## Tests
+
+```bash
+cd backend
+pytest -q
+```
+
+## AI and open-source disclosure
+
+This repository was authored with assistance from ChatGPT (OpenAI) for code drafting, architecture review, and documentation. The implementation uses open-source Python and JavaScript packages listed in `backend/requirements.txt` and `frontend/package.json`. The team must review, understand, test, and be able to explain all submitted code. No external LLM API is required at runtime.
+
+## Team ownership proposal
+
+- VP Mithramoorthy — 40%: architecture, mandate model, intent compiler, threat modelling, integration and technical direction.
+- Dinesh S — 30%: backend APIs, deterministic policy enforcement, gateway, identity checks, evidence storage and backend tests.
+- Charan S — 30%: frontend experience, simulation interface, tool integrity views, integration testing and demo preparation.
+
+Update this declaration if actual work allocation changes; keep commits and task records as evidence of contributions.

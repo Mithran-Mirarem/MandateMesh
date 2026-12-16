@@ -46,11 +46,11 @@ Tool Registry ── canonical definition ──► candidate SHA-256
 - Node.js 18+
 - npm
 
-## Public demo deployment
+## Public judge demo deployment (v1.3)
 
-See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), [docs/TEST_REPORT_v1.2.md](docs/TEST_REPORT_v1.2.md), and the root `render.yaml` Blueprint. Public API routes are protected by a shared demo bearer token; the frontend prompts for it and stores it in the current browser session. This is a hackathon access gate, not per-user authentication or reviewer RBAC.
+See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), [docs/JUDGE_DEMO_MODE_v1.3.md](docs/JUDGE_DEMO_MODE_v1.3.md), and the root `render.yaml` Blueprint. Judges open the public console and click **Enter Judge Demo**. The API issues a 30-minute restricted synthetic-demo session through `POST /api/demo/session`; the master `MANDATEMESH_API_TOKEN` remains server-side and is never sent to the browser. Demo tokens are limited by a backend route allowlist and session ownership checks. This is a controlled hackathon demo, not per-user identity verification or production reviewer RBAC.
 
-**Free Render limitation:** SQLite data is ephemeral on Render Free and is lost on restart, redeploy, or spin-down. Free services may sleep after 15 minutes. Do not claim persistent audit retention for the Free deployment.
+**Free Render limitation:** SQLite data is ephemeral on Render Free and can be lost on restart, redeploy, or spin-down. Do not claim persistent audit retention for the Free deployment.
 
 ## Run locally
 
@@ -80,35 +80,19 @@ Open the URL printed by Vite (normally http://localhost:5173).
 
 The frontend expects the API at `http://127.0.0.1:8000`. To change it, create `frontend/.env` with `VITE_API_URL=http://your-api-host` and restart Vite.
 
-## Suggested judge demo (4–5 minutes)
+## Suggested judge demo (5 minutes)
 
-1. **Command Center (20 sec):** introduce the control plane and the five capabilities.
-2. **Mandate Studio (50 sec):** compile the invoice task; explain why the result is only a draft; approve it as the human owner.
-3. **Red Team Lab (60 sec):** run the six scenarios. Show legitimate read/report calls passing and unauthorized payment, bank update, and cross-supplier access being denied.
-4. **Runtime Gateway (50 sec):** manually evaluate a legitimate request and a payment attempt; show that decisions are recorded.
-5. **Tool DNA (40 sec):** simulate a changed invoice tool schema; show that the observed hash differs from the separately stored approved baseline; repeat registration and confirm it remains quarantined; then show the explicit reviewer-attestation step. Also demonstrate that the runtime gateway denies the action while the required tool is quarantined.
-6. **Evidence Vault (40 sec):** verify the hash-linked chain and inspect the decision receipts.
-7. **Close (20 sec):** explain the core principle: AI can suggest; deterministic policy code enforces.
+Use the current v1.3 public Judge Demo flow and the timed walkthrough in [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md). It covers one-click session entry, mandate compilation and approval, Red Team scenarios, runtime allow/deny decisions, session-local Tool DNA drift and restore, and evidence-chain verification.
 
 ## API summary
 
-- `GET /api/health`
-- `GET /api/overview`
-- `POST /api/mandates/compile`
-- `POST /api/mandates/{id}/approve`
-- `GET /api/mandates`
-- `POST /api/actions/evaluate`
-- `POST /api/simulations/run`
-- `GET /api/tools`
-- `POST /api/tools/register`
-- `POST /api/tools/{name}/verify` (requires expected fingerprint, reviewer label and explicit confirmation in this local prototype)
-- `GET /api/executions`
-- `GET /api/events`
-- `GET /api/evidence/verify`
+- Public: `GET /api/health`, `POST /api/demo/session`.
+- Judge-demo session routes: `GET /api/overview`, `GET /api/mandates`, `POST /api/mandates/compile`, `POST /api/mandates/{id}/approve`, `POST /api/actions/evaluate`, `POST /api/simulations/run`, `GET /api/tools`, `POST /api/demo/tools/simulate-drift`, `POST /api/demo/tools/restore`, `GET /api/executions`, `GET /api/events`, `GET /api/evidence/verify`.
+- Administrator-only routes include shared Tool DNA registration and reviewer-attestation operations such as `POST /api/tools/register` and `POST /api/tools/{name}/verify`; judge-demo tokens cannot call them. See [docs/JUDGE_DEMO_MODE_v1.3.md](docs/JUDGE_DEMO_MODE_v1.3.md) for the enforced allowlist.
 
 ## Security model and prototype limitations
 
-- The default HMAC secret is for local demonstration only. Production startup fails unless `MANDATEMESH_SECRET` is set to a long random value (at least 32 characters). Production also requires `MANDATEMESH_API_TOKEN` and an explicit `MANDATEMESH_ALLOWED_ORIGINS` allowlist. All `/api/*` routes except `/api/health` require a Bearer token when configured. Runtime checks recompute and compare the HMAC before accepting a mandate.
+- The default HMAC secret is for local demonstration only. Production startup fails unless `MANDATEMESH_SECRET` is set to a long random value (at least 32 characters). Production also requires a long random `MANDATEMESH_API_TOKEN` for administrator access and an explicit `MANDATEMESH_ALLOWED_ORIGINS` allowlist. The public health and judge-session issuance routes are exempt; the other API routes require either the master token or a valid restricted judge-session token. Runtime checks recompute and compare the HMAC before accepting a mandate.
 - Authentication is not yet a production identity provider; the prototype demonstrates agent-ID matching, not cryptographic agent attestation.
 - The local adapter runs only deterministic synthetic invoice/report operations. It is not a real REST/MCP connector. A production deployment must keep original tool credentials inaccessible to the agent and expose protected tools only through the gateway; otherwise the gateway can be bypassed.
 - The intent compiler is deterministic and rule-based in this build. It is deliberately transparent and does not pretend to be an LLM. A future LLM provider can propose policy drafts, but human approval and deterministic enforcement remain mandatory.
@@ -138,7 +122,10 @@ Update this declaration if actual work allocation changes; keep commits and task
 
 ## Public Judge Demo Mode (v1.3)
 
-Judges can click **Enter Judge Demo** on the public console. The API issues a 30-minute, restricted synthetic-data session; the master API token is never sent to the browser. Demo sessions can create and approve only their own synthetic invoice mandates, run controlled simulations and inspect evidence. They cannot modify Tool DNA, use unlisted resources, or access administrator-only operations. See [docs/JUDGE_DEMO_MODE_v1.3.md](docs/JUDGE_DEMO_MODE_v1.3.md) for restrictions, deployment settings and storage limitations.
+Judges can click **Enter Judge Demo** on the public console. The API issues a 30-minute, restricted synthetic-data session; the master API token is never sent to the browser. Demo sessions can create and approve only their own synthetic invoice mandates, run controlled simulations, inspect evidence, and simulate/restore a session-local Tool DNA drift overlay. They cannot modify the shared approved Tool DNA registry, use unlisted resources, or access administrator-only operations. See [docs/JUDGE_DEMO_MODE_v1.3.md](docs/JUDGE_DEMO_MODE_v1.3.md) for the enforced restrictions.
 
+## Benchmarking and submission evidence
 
-See [v1.3 Judge Demo Mode Test Report](docs/TEST_REPORT_v1.3.md) for new session restrictions and regression coverage.
+Run the laptop-specific local micro-benchmark using [docs/BENCHMARKING_v1.3.md](docs/BENCHMARKING_v1.3.md). The benchmark uses a temporary isolated SQLite database and reports environment details and latency statistics. It is not a hosted performance or full load test. The five-minute judge walkthrough is in [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md); add the final judge-accessible video URL here or in the submission notes after recording.
+
+See [v1.3 Judge Demo Mode Test Report](docs/TEST_REPORT_v1.3.md) for the recorded test results and remaining evidence items.

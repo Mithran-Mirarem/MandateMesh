@@ -1,0 +1,34 @@
+{
+  "benchmark": "MandateMesh v1.3 local policy authorization",
+  "measured_at_utc": "2026-12-16T20:22:00.880339+00:00",
+  "backend_version": "1.3.0",
+  "environment": {
+    "os": "Windows-11-10.0.26300-SP0",
+    "os_name": "Windows",
+    "os_release": "11",
+    "machine_architecture": "AMD64",
+    "cpu": "13th Gen Intel(R) Core(TM) i5-13420H",
+    "logical_cpu_count": 12,
+    "python_version": "3.12.10",
+    "python_implementation": "CPython"
+  },
+  "method": {
+    "measured_iterations": 200,
+    "warmup_iterations": 25,
+    "transport": "FastAPI TestClient (in-process)",
+    "storage": "SQLite (temporary isolated benchmark database)",
+    "measured_operation": "POST /api/actions/evaluate for an allowed synthetic invoice.read action",
+    "scope_note": "Includes local FastAPI/TestClient and SQLite overhead; excludes internet, Render hosting, external tools, LLM inference, and production network latency."
+  },
+  "results_ms": {
+    "mean": 66.139,
+    "median": 63.782,
+    "p95": 84.707,
+    "min": 52.16,
+    "max": 156.244,
+    "stdev": 12.186
+  },
+  "decision_counts": {
+    "ALLOW": 200
+  }
+}

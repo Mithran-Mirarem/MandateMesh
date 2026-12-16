@@ -10,26 +10,81 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 BASE = Path(__file__).resolve().parent.parent
 DB_PATH = Path(os.getenv("MANDATEMESH_DB", BASE / "mandatemesh.db"))
-SECRET = os.getenv("MANDATEMESH_SECRET", "local-demo-secret-change-before-deployment").encode()
+LOCAL_DEMO_SECRET = "local-demo-secret-change-before-deployment"
+DEPLOYMENT_ENV = os.getenv("MANDATEMESH_ENV", "development").strip().lower()
+SECRET_VALUE = os.getenv("MANDATEMESH_SECRET", LOCAL_DEMO_SECRET)
+SECRET = SECRET_VALUE.encode("utf-8")
+API_TOKEN = os.getenv("MANDATEMESH_API_TOKEN", "").strip()
+ALLOWED_ORIGINS = [
+    origin.strip().rstrip("/")
+    for origin in os.getenv(
+        "MANDATEMESH_ALLOWED_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173",
+    ).split(",")
+    if origin.strip()
+]
+
+
+def validate_runtime_configuration() -> None:
+    """Fail closed when configured for a public deployment without secrets."""
+    if DEPLOYMENT_ENV == "production":
+        if SECRET_VALUE == LOCAL_DEMO_SECRET or len(SECRET) < 32:
+            raise RuntimeError("Production requires MANDATEMESH_SECRET with at least 32 characters.")
+        if len(API_TOKEN) < 32:
+            raise RuntimeError("Production requires MANDATEMESH_API_TOKEN with at least 32 characters.")
+        if not ALLOWED_ORIGINS or any(origin == "*" or not origin.startswith("https://") for origin in ALLOWED_ORIGINS):
+            raise RuntimeError("Production requires explicit HTTPS origins in MANDATEMESH_ALLOWED_ORIGINS.")
+
+
+validate_runtime_configuration()
 
 app = FastAPI(
     title="MandateMesh API",
-    version="1.1.0",
+    version="1.2.0",
     description="Task-bound authorization and agent-action assurance prototype",
 )
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+    max_age=600,
 )
+
+
+@app.middleware("http")
+async def protect_api_with_demo_token(request: Request, call_next):
+    """Require a shared demo bearer token for protected API routes when configured.
+
+    /api/health remains public for hosting health checks. OPTIONS requests are
+    passed through so CORS preflight can complete. In production configuration,
+    startup validation guarantees that API_TOKEN is set.
+    """
+    protected = request.url.path.startswith("/api/") and request.url.path != "/api/health"
+    if protected and request.method != "OPTIONS" and API_TOKEN:
+        scheme, _, supplied = request.headers.get("Authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or not supplied or not hmac.compare_digest(supplied.encode("utf-8"), API_TOKEN.encode("utf-8")):
+            response_headers = {"WWW-Authenticate": "Bearer", "Vary": "Origin"}
+            request_origin = request.headers.get("Origin", "").rstrip("/")
+            # Include CORS headers on auth failures even when auth middleware is
+            # outermost; otherwise browsers hide the 401 from the access gate.
+            if request_origin in ALLOWED_ORIGINS:
+                response_headers["Access-Control-Allow-Origin"] = request_origin
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Workspace access token is missing or invalid."},
+                headers=response_headers,
+            )
+    return await call_next(request)
+
 
 ACTIONS = {
     "invoice.read": "Read supplier invoices",
@@ -285,7 +340,7 @@ def suggest_actions(task: str) -> tuple[list[str], list[str]]:
 
 @app.get("/api/health")
 def health() -> dict[str, str]:
-    return {"status": "operational", "service": "MandateMesh", "version": "1.1.0", "time": iso()}
+    return {"status": "operational", "service": "MandateMesh", "version": "1.2.0", "time": iso()}
 
 
 @app.get("/api/overview")

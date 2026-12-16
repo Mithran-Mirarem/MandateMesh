@@ -46,6 +46,12 @@ Tool Registry ── canonical definition ──► candidate SHA-256
 - Node.js 18+
 - npm
 
+## Public demo deployment
+
+See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), [docs/TEST_REPORT_v1.2.md](docs/TEST_REPORT_v1.2.md), and the root `render.yaml` Blueprint. Public API routes are protected by a shared demo bearer token; the frontend prompts for it and stores it in the current browser session. This is a hackathon access gate, not per-user authentication or reviewer RBAC.
+
+**Free Render limitation:** SQLite data is ephemeral on Render Free and is lost on restart, redeploy, or spin-down. Free services may sleep after 15 minutes. Do not claim persistent audit retention for the Free deployment.
+
 ## Run locally
 
 ### 1. Backend
@@ -102,7 +108,7 @@ The frontend expects the API at `http://127.0.0.1:8000`. To change it, create `f
 
 ## Security model and prototype limitations
 
-- The default HMAC secret is for local demonstration only. Set `MANDATEMESH_SECRET` to a long random secret outside local development. Runtime checks recompute and compare the HMAC before accepting a mandate.
+- The default HMAC secret is for local demonstration only. Production startup fails unless `MANDATEMESH_SECRET` is set to a long random value (at least 32 characters). Production also requires `MANDATEMESH_API_TOKEN` and an explicit `MANDATEMESH_ALLOWED_ORIGINS` allowlist. All `/api/*` routes except `/api/health` require a Bearer token when configured. Runtime checks recompute and compare the HMAC before accepting a mandate.
 - Authentication is not yet a production identity provider; the prototype demonstrates agent-ID matching, not cryptographic agent attestation.
 - The local adapter runs only deterministic synthetic invoice/report operations. It is not a real REST/MCP connector. A production deployment must keep original tool credentials inaccessible to the agent and expose protected tools only through the gateway; otherwise the gateway can be bypassed.
 - The intent compiler is deterministic and rule-based in this build. It is deliberately transparent and does not pretend to be an LLM. A future LLM provider can propose policy drafts, but human approval and deterministic enforcement remain mandatory.

@@ -282,3 +282,48 @@ def test_new_custom_tool_is_quarantined_until_review(client):
     row = next(item for item in client.get("/api/tools").json() if item["name"] == "customer.export")
     assert row["status"] == "VERIFIED"
     assert row["baseline_matches"] is True
+
+
+# Deployment guard tests. The normal local test environment leaves API_TOKEN empty.
+def test_api_token_protects_mutating_and_read_api_but_health_remains_public(client, monkeypatch):
+    monkeypatch.setattr(main, "API_TOKEN", "test-demo-token-with-at-least-32-chars")
+
+    assert client.get("/api/health").status_code == 200
+    assert client.get("/api/overview").status_code == 401
+    assert client.post("/api/mandates/compile", json={"task": "Read invoices and prepare a report."}).status_code == 401
+
+    headers = {"Authorization": "Bearer test-demo-token-with-at-least-32-chars"}
+    assert client.get("/api/overview", headers=headers).status_code == 200
+    assert client.get("/api/tools", headers={"Authorization": "Bearer wrong-token"}).status_code == 401
+
+
+def test_production_configuration_fails_closed_without_real_secrets(monkeypatch):
+    monkeypatch.setattr(main, "DEPLOYMENT_ENV", "production")
+    monkeypatch.setattr(main, "SECRET_VALUE", main.LOCAL_DEMO_SECRET)
+    monkeypatch.setattr(main, "SECRET", main.LOCAL_DEMO_SECRET.encode("utf-8"))
+    monkeypatch.setattr(main, "API_TOKEN", "")
+    monkeypatch.setattr(main, "ALLOWED_ORIGINS", ["https://console.example.com"])
+    with pytest.raises(RuntimeError, match="MANDATEMESH_SECRET"):
+        main.validate_runtime_configuration()
+
+
+def test_production_configuration_accepts_explicit_secrets_and_origin(monkeypatch):
+    monkeypatch.setattr(main, "DEPLOYMENT_ENV", "production")
+    monkeypatch.setattr(main, "SECRET_VALUE", "s" * 48)
+    monkeypatch.setattr(main, "SECRET", ("s" * 48).encode("utf-8"))
+    monkeypatch.setattr(main, "API_TOKEN", "t" * 48)
+    monkeypatch.setattr(main, "ALLOWED_ORIGINS", ["https://console.example.com"])
+    main.validate_runtime_configuration()
+
+
+def test_cors_preflight_allows_authorization_header(client):
+    response = client.options(
+        "/api/overview",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "authorization,content-type",
+        },
+    )
+    assert response.status_code == 200
+    assert response.headers.get("access-control-allow-origin") == "http://localhost:5173"

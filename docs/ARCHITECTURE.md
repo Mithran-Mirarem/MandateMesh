@@ -46,3 +46,15 @@ Production identity federation, asymmetric signatures and managed KMS, persisten
 - Runtime checks derive the required built-in tool from the action; omitting `tool_name` cannot skip integrity enforcement. A supplied mismatching tool name is denied.
 - Re-verification requires explicit confirmation and the exact current candidate fingerprint, preventing approval of a different candidate after review began. The reviewer label is only a local prototype attestation; production requires authenticated identity and authorization.
 - `ALLOW` invokes a deterministic local synthetic adapter for invoice read, invoice extract and report creation. All returned results are synthetic; financial actions remain denied by the mandate.
+
+
+## v1.3 public judge demo boundary
+
+- `POST /api/demo/session` is the only public session-issuance route (besides health checks). It returns a cryptographically random, 30-minute opaque demo token; the database stores only an HMAC fingerprint.
+- The master `MANDATEMESH_API_TOKEN` remains server-side. Demo tokens are recognized separately and receive a strict route allowlist in middleware.
+- Each demo session owns its own mandates, evidence events and local executions. Demo mandate creation is fixed to `invoice-agent`, the `supplier:ACME-001` synthetic resource and a maximum two-hour mandate TTL.
+- Tool DNA drift is represented by `demo_tool_overrides`, keyed by the judge session. This lets judges demonstrate quarantine and runtime denial without mutating the shared registered-tool baseline or impacting another judge.
+- The demo route allowlist excludes shared tool registration and production re-verification endpoints. Restore removes only the session-local simulated drift overlay.
+- Session issuance is rate-limited by a keyed client-network fingerprint. Expired sessions are rejected; revoked sessions are also rejected.
+- The public frontend obtains a demo token with one click and keeps it in `sessionStorage`. No master API token is embedded in frontend assets.
+- Render Free SQLite storage is ephemeral; session and evidence persistence across service restarts is not guaranteed.

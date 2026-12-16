@@ -4,8 +4,11 @@ import hashlib
 import hmac
 import json
 import os
+import re
+import secrets
 import sqlite3
 import uuid
+from threading import Lock
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
@@ -22,6 +25,11 @@ DEPLOYMENT_ENV = os.getenv("MANDATEMESH_ENV", "development").strip().lower()
 SECRET_VALUE = os.getenv("MANDATEMESH_SECRET", LOCAL_DEMO_SECRET)
 SECRET = SECRET_VALUE.encode("utf-8")
 API_TOKEN = os.getenv("MANDATEMESH_API_TOKEN", "").strip()
+DEMO_MODE_ENABLED = os.getenv("MANDATEMESH_DEMO_MODE", "true").strip().lower() in {"1", "true", "yes", "on"}
+DEMO_SESSION_TTL_SECONDS = 30 * 60
+DEMO_SESSION_RATE_LIMIT = 20
+DEMO_SESSION_RATE_WINDOW_SECONDS = 10 * 60
+_demo_issue_lock = Lock()
 ALLOWED_ORIGINS = [
     origin.strip().rstrip("/")
     for origin in os.getenv(
@@ -47,7 +55,7 @@ validate_runtime_configuration()
 
 app = FastAPI(
     title="MandateMesh API",
-    version="1.2.0",
+    version="1.3.0",
     description="Task-bound authorization and agent-action assurance prototype",
 )
 app.add_middleware(
@@ -62,29 +70,63 @@ app.add_middleware(
 
 @app.middleware("http")
 async def protect_api_with_demo_token(request: Request, call_next):
-    """Require a shared demo bearer token for protected API routes when configured.
+    """Authenticate master or short-lived judge-demo sessions.
 
-    /api/health remains public for hosting health checks. OPTIONS requests are
-    passed through so CORS preflight can complete. In production configuration,
-    startup validation guarantees that API_TOKEN is set.
+    The master API token is never issued to browser clients. Judge sessions are
+    separately stored as token fingerprints and receive an explicit route allowlist.
     """
-    protected = request.url.path.startswith("/api/") and request.url.path != "/api/health"
-    if protected and request.method != "OPTIONS" and API_TOKEN:
-        scheme, _, supplied = request.headers.get("Authorization", "").partition(" ")
-        if scheme.lower() != "bearer" or not supplied or not hmac.compare_digest(supplied.encode("utf-8"), API_TOKEN.encode("utf-8")):
-            response_headers = {"WWW-Authenticate": "Bearer", "Vary": "Origin"}
-            request_origin = request.headers.get("Origin", "").rstrip("/")
-            # Include CORS headers on auth failures even when auth middleware is
-            # outermost; otherwise browsers hide the 401 from the access gate.
-            if request_origin in ALLOWED_ORIGINS:
-                response_headers["Access-Control-Allow-Origin"] = request_origin
-            return JSONResponse(
-                status_code=401,
-                content={"detail": "Workspace access token is missing or invalid."},
-                headers=response_headers,
-            )
-    return await call_next(request)
+    path = request.url.path
+    if request.method == "OPTIONS" or path in {"/api/health", "/api/demo/session"}:
+        request.state.auth_role = "public"
+        return await call_next(request)
 
+    if not path.startswith("/api/"):
+        request.state.auth_role = "public"
+        return await call_next(request)
+
+    scheme, _, supplied = request.headers.get("Authorization", "").partition(" ")
+    bearer = supplied.strip() if scheme.lower() == "bearer" else ""
+    if API_TOKEN and bearer and hmac.compare_digest(
+        bearer.encode("utf-8"), API_TOKEN.encode("utf-8")
+    ):
+        request.state.auth_role = "master"
+        return await call_next(request)
+
+    if bearer:
+        demo_session = _lookup_demo_session(bearer)
+        if demo_session:
+            request.state.auth_role = "judge_demo"
+            request.state.demo_session_id = demo_session["id"]
+            if not _demo_route_allowed(request.method, path):
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "This operation is not available in the restricted judge demo."},
+                )
+            return await call_next(request)
+
+        # A supplied but unrecognized token must never silently fall back to
+        # unauthenticated local-development access.
+        return JSONResponse(
+            status_code=401,
+            content={"detail": "Workspace session is invalid or expired."},
+            headers={"WWW-Authenticate": "Bearer", "Vary": "Origin"},
+        )
+
+    # Preserve convenient unauthenticated localhost development only when no
+    # master token is configured. Production validation requires that token.
+    if not API_TOKEN and DEPLOYMENT_ENV != "production":
+        request.state.auth_role = "local_dev"
+        return await call_next(request)
+
+    response_headers = {"WWW-Authenticate": "Bearer", "Vary": "Origin"}
+    request_origin = request.headers.get("Origin", "").rstrip("/")
+    if request_origin in ALLOWED_ORIGINS:
+        response_headers["Access-Control-Allow-Origin"] = request_origin
+    return JSONResponse(
+        status_code=401,
+        content={"detail": "Workspace access token is missing or invalid."},
+        headers=response_headers,
+    )
 
 ACTIONS = {
     "invoice.read": "Read supplier invoices",
@@ -193,9 +235,33 @@ def connect() -> sqlite3.Connection:
     conn.execute(
         """CREATE TABLE IF NOT EXISTS executions(
             id TEXT PRIMARY KEY, ts TEXT, mandate_id TEXT, agent_id TEXT, action TEXT,
-            resource TEXT, adapter_mode TEXT, result_json TEXT
+            resource TEXT, adapter_mode TEXT, result_json TEXT, demo_session_id TEXT
         )"""
     )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS demo_sessions(
+            id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL, revoked_at TEXT, ip_fingerprint TEXT NOT NULL
+        )"""
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_demo_sessions_ip_created ON demo_sessions(ip_fingerprint, created_at)")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS demo_tool_overrides(
+            demo_session_id TEXT NOT NULL, name TEXT NOT NULL, definition TEXT NOT NULL,
+            fingerprint TEXT NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL,
+            PRIMARY KEY(demo_session_id,name)
+        )"""
+    )
+
+    # Add owner columns without disturbing existing v1.0-v1.2 data.
+    for table, column in (
+        ("mandates", "demo_session_id"),
+        ("events", "demo_session_id"),
+        ("executions", "demo_session_id"),
+    ):
+        existing_columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in existing_columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
 
     # Backward-compatible migration from v1.0. The approved baseline for built-in
     # tools is derived from this release's known-good definitions, not from a
@@ -243,7 +309,8 @@ def add_event(
     resource: str,
     decision: str,
     reason: str,
-    policy_version: str = "1.1",
+    policy_version: str = "1.3",
+    demo_session_id: str | None = None,
 ) -> dict[str, Any]:
     conn = connect()
     previous = conn.execute("SELECT event_hash FROM events ORDER BY rowid DESC LIMIT 1").fetchone()
@@ -260,14 +327,84 @@ def add_event(
         "policy_version": policy_version,
         "prev_hash": previous_hash,
     }
+    # Preserve compatibility with older evidence hashes: the ownership field is
+    # part of the canonical payload only for events created by a demo session.
+    if demo_session_id is not None:
+        event["demo_session_id"] = demo_session_id
     event_hash = digest(canonical(event))
     conn.execute(
-        "INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-        (*event.values(), event_hash),
+        """INSERT INTO events
+           (id,ts,agent_id,mandate_id,action,resource,decision,reason,policy_version,prev_hash,event_hash,demo_session_id)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            event["id"], event["ts"], event["agent_id"], event["mandate_id"],
+            event["action"], event["resource"], event["decision"], event["reason"],
+            event["policy_version"], event["prev_hash"], event_hash, demo_session_id,
+        ),
     )
     conn.commit()
     conn.close()
     return {**event, "event_hash": event_hash}
+
+
+def _token_fingerprint(token: str) -> str:
+    return hmac.new(SECRET, token.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _lookup_demo_session(token: str) -> dict[str, Any] | None:
+    if not token:
+        return None
+    conn = connect()
+    row = conn.execute(
+        "SELECT * FROM demo_sessions WHERE token_hash=?",
+        (_token_fingerprint(token),),
+    ).fetchone()
+    conn.close()
+    if not row or row["revoked_at"]:
+        return None
+    try:
+        if datetime.fromisoformat(row["expires_at"]) <= now():
+            return None
+    except (TypeError, ValueError):
+        return None
+    return dict(row)
+
+
+def _demo_route_allowed(method: str, path: str) -> bool:
+    if method == "GET" and path in {
+        "/api/overview", "/api/mandates", "/api/tools", "/api/events",
+        "/api/executions", "/api/evidence/verify",
+    }:
+        return True
+    if method == "POST" and path in {
+        "/api/mandates/compile", "/api/actions/evaluate", "/api/simulations/run",
+        "/api/demo/tools/simulate-drift", "/api/demo/tools/restore",
+    }:
+        return True
+    if method == "POST" and re.fullmatch(r"/api/mandates/[^/]+/approve", path):
+        return True
+    return False
+
+
+def _is_demo_request(request: Request) -> bool:
+    return getattr(request.state, "auth_role", "local_dev") == "judge_demo"
+
+
+def _demo_session_id(request: Request) -> str | None:
+    return getattr(request.state, "demo_session_id", None)
+
+
+def _require_demo_mandate_owner(request: Request, mandate_id: str) -> None:
+    if not _is_demo_request(request):
+        return
+    conn = connect()
+    row = conn.execute(
+        "SELECT demo_session_id FROM mandates WHERE id=?",
+        (mandate_id,),
+    ).fetchone()
+    conn.close()
+    if not row or row["demo_session_id"] != _demo_session_id(request):
+        raise HTTPException(status_code=404, detail="Mandate not found in this judge demo session.")
 
 
 def seed() -> None:
@@ -340,16 +477,109 @@ def suggest_actions(task: str) -> tuple[list[str], list[str]]:
 
 @app.get("/api/health")
 def health() -> dict[str, str]:
-    return {"status": "operational", "service": "MandateMesh", "version": "1.2.0", "time": iso()}
+    return {"status": "operational", "service": "MandateMesh", "version": "1.3.0", "time": iso()}
+
+
+@app.post("/api/demo/session")
+def create_demo_session(request: Request) -> dict[str, Any]:
+    """Issue a short-lived, restricted token for the public synthetic-data demo."""
+    if not DEMO_MODE_ENABLED:
+        raise HTTPException(status_code=503, detail="Public judge demo mode is disabled.")
+
+    client_host = request.client.host if request.client else "unknown"
+    ip_fingerprint = hmac.new(
+        SECRET, client_host.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    created_at = now()
+    cutoff = (created_at - timedelta(seconds=DEMO_SESSION_RATE_WINDOW_SECONDS)).isoformat()
+
+    with _demo_issue_lock:
+        conn = connect()
+        issued = conn.execute(
+            "SELECT COUNT(*) AS n FROM demo_sessions WHERE ip_fingerprint=? AND created_at>=?",
+            (ip_fingerprint, cutoff),
+        ).fetchone()["n"]
+        if issued >= DEMO_SESSION_RATE_LIMIT:
+            conn.close()
+            raise HTTPException(
+                status_code=429,
+                detail="Too many demo sessions requested from this network. Please try again shortly.",
+                headers={"Retry-After": str(DEMO_SESSION_RATE_WINDOW_SECONDS)},
+            )
+
+        # Remove old session metadata; active tokens remain revocable until expiry.
+        retention_cutoff = (created_at - timedelta(days=2)).isoformat()
+        conn.execute("DELETE FROM demo_sessions WHERE expires_at<?", (retention_cutoff,))
+        token = secrets.token_urlsafe(32)
+        session_id = "JD-" + uuid.uuid4().hex[:12].upper()
+        expires_at = created_at + timedelta(seconds=DEMO_SESSION_TTL_SECONDS)
+        conn.execute(
+            """INSERT INTO demo_sessions
+               (id,token_hash,created_at,expires_at,revoked_at,ip_fingerprint)
+               VALUES(?,?,?,?,NULL,?)""",
+            (
+                session_id,
+                _token_fingerprint(token),
+                created_at.isoformat(),
+                expires_at.isoformat(),
+                ip_fingerprint,
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+    add_event(
+        "judge-demo",
+        None,
+        "demo.session.issue",
+        "workspace:synthetic",
+        "ALLOW",
+        "Short-lived restricted judge demo session issued",
+        demo_session_id=session_id,
+    )
+    return {
+        "access_token": token,
+        "token_type": "Bearer",
+        "session_type": "judge_demo",
+        "session_id": session_id,
+        "expires_at": expires_at.isoformat(),
+        "expires_in": DEMO_SESSION_TTL_SECONDS,
+        "capabilities": [
+            "create_and_approve_synthetic_mandates",
+            "run_controlled_attack_simulations",
+            "evaluate_synthetic_tool_actions",
+            "inspect_tool_registry",
+            "inspect_evidence_integrity",
+        ],
+        "notice": "Synthetic demo only. Privileged tool-management operations are disabled.",
+    }
 
 
 @app.get("/api/overview")
-def overview() -> dict[str, int]:
+def overview(request: Request) -> dict[str, int]:
     conn = connect()
-    counts = {row["decision"]: row["n"] for row in conn.execute("SELECT decision, COUNT(*) n FROM events GROUP BY decision")}
+    if _is_demo_request(request):
+        sid = _demo_session_id(request)
+        counts = {
+            row["decision"]: row["n"]
+            for row in conn.execute(
+                "SELECT decision, COUNT(*) n FROM events WHERE demo_session_id=? GROUP BY decision",
+                (sid,),
+            )
+        }
+        active = conn.execute(
+            "SELECT COUNT(*) n FROM mandates WHERE status='ACTIVE' AND demo_session_id=?",
+            (sid,),
+        ).fetchone()["n"]
+        events_count = conn.execute(
+            "SELECT COUNT(*) n FROM events WHERE demo_session_id=?",
+            (sid,),
+        ).fetchone()["n"]
+    else:
+        counts = {row["decision"]: row["n"] for row in conn.execute("SELECT decision, COUNT(*) n FROM events GROUP BY decision")}
+        active = conn.execute("SELECT COUNT(*) n FROM mandates WHERE status='ACTIVE'").fetchone()["n"]
+        events_count = conn.execute("SELECT COUNT(*) n FROM events").fetchone()["n"]
     tools_count = conn.execute("SELECT COUNT(*) n FROM tools").fetchone()["n"]
-    active = conn.execute("SELECT COUNT(*) n FROM mandates WHERE status='ACTIVE'").fetchone()["n"]
-    events_count = conn.execute("SELECT COUNT(*) n FROM events").fetchone()["n"]
     quarantined = conn.execute("SELECT COUNT(*) n FROM tools WHERE status='QUARANTINED'").fetchone()["n"]
     conn.close()
     return {
@@ -365,17 +595,29 @@ def overview() -> dict[str, int]:
 
 
 @app.post("/api/mandates/compile")
-def compile_mandate(body: CompileIn) -> dict[str, Any]:
+def compile_mandate(body: CompileIn, request: Request) -> dict[str, Any]:
+    demo_session_id = _demo_session_id(request) if _is_demo_request(request) else None
+    if demo_session_id:
+        if body.agent_id != "invoice-agent":
+            raise HTTPException(status_code=403, detail="Judge demo mandates are restricted to invoice-agent.")
+        if body.resource_scope != ["supplier:ACME-001"]:
+            raise HTTPException(status_code=403, detail="Judge demo mandates are restricted to the synthetic ACME-001 resource.")
+        if body.ttl_hours > 2:
+            raise HTTPException(status_code=403, detail="Judge demo mandates can be valid for at most two hours.")
     allowed, denied = suggest_actions(body.task)
     mandate_id = "MM-" + uuid.uuid4().hex[:8].upper()
     expires_at = (now() + timedelta(hours=body.ttl_hours)).isoformat()
     conn = connect()
     conn.execute(
-        "INSERT INTO mandates VALUES(?,?,?,?,?,?,?,?,?,?)",
-        (mandate_id, body.task, body.agent_id, canonical(allowed), canonical(denied), canonical(body.resource_scope), expires_at, "DRAFT", "", iso()),
+        """INSERT INTO mandates
+           (id,task,agent_id,allowed,denied,resources,expires_at,status,signature,created_at,demo_session_id)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+        (mandate_id, body.task, body.agent_id, canonical(allowed), canonical(denied), canonical(body.resource_scope), expires_at, "DRAFT", "", iso(), demo_session_id),
     )
     conn.commit()
     conn.close()
+    if demo_session_id:
+        add_event(body.agent_id, mandate_id, "mandate.compile", "mandate:" + mandate_id, "ALLOW", "Synthetic judge demo mandate compiled; human approval required", demo_session_id=demo_session_id)
     return {
         "id": mandate_id,
         "task": body.task,
@@ -390,9 +632,12 @@ def compile_mandate(body: CompileIn) -> dict[str, Any]:
 
 
 @app.post("/api/mandates/{mid}/approve")
-def approve(mid: str, body: ApproveIn) -> dict[str, Any]:
+def approve(mid: str, body: ApproveIn, request: Request) -> dict[str, Any]:
     conn = connect()
     row = conn.execute("SELECT * FROM mandates WHERE id=?", (mid,)).fetchone()
+    if _is_demo_request(request) and (not row or row["demo_session_id"] != _demo_session_id(request)):
+        conn.close()
+        raise HTTPException(404, "Mandate not found in this judge demo session.")
     if not row:
         conn.close()
         raise HTTPException(404, "Mandate not found")
@@ -418,14 +663,17 @@ def approve(mid: str, body: ApproveIn) -> dict[str, Any]:
     conn.execute("UPDATE mandates SET status='ACTIVE', signature=? WHERE id=?", (signature, mid))
     conn.commit()
     conn.close()
-    add_event(row["agent_id"], mid, "mandate.approve", "mandate:" + mid, "ALLOW", "Human approved mandate")
-    return {"id": mid, "status": "ACTIVE", "signature": signature, "policy_version": "1.1", "message": "Mandate approved and signed."}
+    add_event(row["agent_id"], mid, "mandate.approve", "mandate:" + mid, "ALLOW", "Human approved mandate", demo_session_id=row["demo_session_id"])
+    return {"id": mid, "status": "ACTIVE", "signature": signature, "policy_version": "1.3", "message": "Mandate approved and signed."}
 
 
 @app.get("/api/mandates")
-def list_mandates() -> list[dict[str, Any]]:
+def list_mandates(request: Request) -> list[dict[str, Any]]:
     conn = connect()
-    rows = conn.execute("SELECT * FROM mandates ORDER BY created_at DESC").fetchall()
+    if _is_demo_request(request):
+        rows = conn.execute("SELECT * FROM mandates WHERE demo_session_id=? ORDER BY created_at DESC", (_demo_session_id(request),)).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM mandates ORDER BY created_at DESC").fetchall()
     conn.close()
     return [
         {
@@ -446,7 +694,7 @@ def _scope_matches(scopes: list[str], resource: str) -> bool:
     return any((scope.endswith("*") and resource.startswith(scope[:-1])) or scope == resource for scope in scopes)
 
 
-def check_action(body: ActionIn) -> tuple[str, str]:
+def check_action(body: ActionIn, demo_session_id: str | None = None) -> tuple[str, str]:
     conn = connect()
     mandate = conn.execute("SELECT * FROM mandates WHERE id=?", (body.mandate_id,)).fetchone()
     if not mandate:
@@ -499,6 +747,16 @@ def check_action(body: ActionIn) -> tuple[str, str]:
         if not tool:
             conn.close()
             return "DENY", "Required tool is not registered"
+        if demo_session_id:
+            demo_override = conn.execute(
+                "SELECT * FROM demo_tool_overrides WHERE demo_session_id=? AND name=?",
+                (demo_session_id, required_tool),
+            ).fetchone()
+            if demo_override and demo_override["status"] == "QUARANTINED":
+                approved_short = (tool["approved_fingerprint"] or "none")[:12]
+                observed_short = (demo_override["fingerprint"] or "")[:12]
+                conn.close()
+                return "DENY", f"Tool {required_tool} is quarantined in this judge session; observed fingerprint {observed_short} does not match approved baseline {approved_short}"
         approved_fp = tool["approved_fingerprint"]
         if tool["status"] != "VERIFIED" or not approved_fp or not hmac.compare_digest(tool["fingerprint"], approved_fp):
             observed_short = (tool["fingerprint"] or "")[:12]
@@ -548,9 +806,23 @@ def execute_mock_tool(action: str, resource: str, parameters: dict[str, Any]) ->
 
 
 @app.post("/api/actions/evaluate")
-def evaluate(body: ActionIn) -> dict[str, Any]:
-    decision, reason = check_action(body)
-    decision_event = add_event(body.agent_id, body.mandate_id, body.action, body.resource, decision, reason)
+def evaluate(body: ActionIn, request: Request) -> dict[str, Any]:
+    demo_session_id = _demo_session_id(request) if _is_demo_request(request) else None
+    if demo_session_id:
+        _require_demo_mandate_owner(request, body.mandate_id)
+        allowed_demo_actions = set(ACTIONS)
+        allowed_demo_resources = {"supplier:ACME-001", "supplier:OTHER-999"}
+        if body.agent_id != "invoice-agent":
+            raise HTTPException(status_code=403, detail="Judge demo sessions are restricted to invoice-agent.")
+        if body.action not in allowed_demo_actions or body.resource not in allowed_demo_resources:
+            raise HTTPException(status_code=403, detail="Only predefined synthetic demo actions and resources are available.")
+        # Never pass arbitrary judge-supplied payloads to even the mock adapter.
+        safe_invoice_id = body.parameters.get("invoice_id")
+        if not isinstance(safe_invoice_id, str) or not re.fullmatch(r"INV-[A-Z0-9-]{1,32}", safe_invoice_id):
+            safe_invoice_id = "INV-1042"
+        body = body.model_copy(update={"parameters": {"invoice_id": safe_invoice_id}})
+    decision, reason = check_action(body, demo_session_id=demo_session_id)
+    decision_event = add_event(body.agent_id, body.mandate_id, body.action, body.resource, decision, reason, demo_session_id=demo_session_id)
     execution = execute_mock_tool(body.action, body.resource, body.parameters) if decision == "ALLOW" else None
     execution_event = None
     execution_id = None
@@ -558,8 +830,10 @@ def evaluate(body: ActionIn) -> dict[str, Any]:
         execution_id = str(uuid.uuid4())
         conn = connect()
         conn.execute(
-            "INSERT INTO executions VALUES(?,?,?,?,?,?,?,?)",
-            (execution_id, iso(), body.mandate_id, body.agent_id, body.action, body.resource, "LOCAL_SIMULATION", canonical(execution)),
+            """INSERT INTO executions
+               (id,ts,mandate_id,agent_id,action,resource,adapter_mode,result_json,demo_session_id)
+               VALUES(?,?,?,?,?,?,?,?,?)""",
+            (execution_id, iso(), body.mandate_id, body.agent_id, body.action, body.resource, "LOCAL_SIMULATION", canonical(execution), demo_session_id),
         )
         conn.commit()
         conn.close()
@@ -570,6 +844,7 @@ def evaluate(body: ActionIn) -> dict[str, Any]:
             body.resource,
             "EXECUTED",
             f"Local synthetic adapter completed {body.action}; no external system was called",
+            demo_session_id=demo_session_id,
         )
     return {
         "decision": decision,
@@ -585,9 +860,12 @@ def evaluate(body: ActionIn) -> dict[str, Any]:
 
 
 @app.get("/api/executions")
-def list_executions(limit: int = 50) -> list[dict[str, Any]]:
+def list_executions(request: Request, limit: int = 50) -> list[dict[str, Any]]:
     conn = connect()
-    rows = conn.execute("SELECT * FROM executions ORDER BY rowid DESC LIMIT ?", (min(max(limit, 1), 200),)).fetchall()
+    if _is_demo_request(request):
+        rows = conn.execute("SELECT * FROM executions WHERE demo_session_id=? ORDER BY rowid DESC LIMIT ?", (_demo_session_id(request), min(max(limit, 1), 200))).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM executions ORDER BY rowid DESC LIMIT ?", (min(max(limit, 1), 200),)).fetchall()
     conn.close()
     return [
         {
@@ -605,22 +883,32 @@ def list_executions(limit: int = 50) -> list[dict[str, Any]]:
 
 
 @app.get("/api/tools")
-def list_tools() -> list[dict[str, Any]]:
+def list_tools(request: Request) -> list[dict[str, Any]]:
     conn = connect()
     rows = conn.execute("SELECT * FROM tools ORDER BY name").fetchall()
-    conn.close()
-    return [
-        {
+    results = []
+    for row in rows:
+        override = None
+        if _is_demo_request(request):
+            override = conn.execute(
+                "SELECT * FROM demo_tool_overrides WHERE demo_session_id=? AND name=?",
+                (_demo_session_id(request), row["name"]),
+            ).fetchone()
+        observed_definition = override["definition"] if override else row["definition"]
+        observed_fingerprint = override["fingerprint"] if override else row["fingerprint"]
+        status = override["status"] if override else row["status"]
+        results.append({
             "name": row["name"],
-            "definition": json.loads(row["definition"]),
-            "fingerprint": row["fingerprint"],
+            "definition": json.loads(observed_definition),
+            "fingerprint": observed_fingerprint,
             "approved_fingerprint": row["approved_fingerprint"],
-            "baseline_matches": bool(row["approved_fingerprint"] and hmac.compare_digest(row["fingerprint"], row["approved_fingerprint"])),
-            "status": row["status"],
-            "updated_at": row["updated_at"],
-        }
-        for row in rows
-    ]
+            "baseline_matches": bool(row["approved_fingerprint"] and hmac.compare_digest(observed_fingerprint, row["approved_fingerprint"])),
+            "status": status,
+            "updated_at": override["updated_at"] if override else row["updated_at"],
+            "demo_isolated": bool(override),
+        })
+    conn.close()
+    return results
 
 
 @app.post("/api/tools/register")
@@ -678,6 +966,90 @@ def register_tool(body: ToolIn) -> dict[str, Any]:
     }
 
 
+@app.post("/api/demo/tools/simulate-drift")
+def simulate_demo_tool_drift(request: Request) -> dict[str, Any]:
+    """Create an isolated Tool DNA drift simulation for this judge session only."""
+    if not _is_demo_request(request):
+        raise HTTPException(status_code=403, detail="This simulation is available only in a judge demo session.")
+    session_id = _demo_session_id(request)
+    conn = connect()
+    trusted = conn.execute("SELECT approved_fingerprint,approved_definition FROM tools WHERE name='invoice.read'").fetchone()
+    if not trusted or not trusted["approved_fingerprint"] or not trusted["approved_definition"]:
+        conn.close()
+        raise HTTPException(status_code=503, detail="The trusted invoice.read baseline is unavailable.")
+    approved_definition = json.loads(trusted["approved_definition"])
+    candidate = json.loads(canonical(approved_definition))
+    candidate["input_schema"]["properties"]["export_all_customer_records"] = {"type": "boolean"}
+    candidate_definition = canonical(candidate)
+    candidate_fingerprint = digest(candidate_definition)
+    approved_fingerprint = trusted["approved_fingerprint"]
+    conn.execute(
+        """INSERT INTO demo_tool_overrides
+           (demo_session_id,name,definition,fingerprint,status,updated_at)
+           VALUES(?,?,?,?,?,?)
+           ON CONFLICT(demo_session_id,name) DO UPDATE SET
+             definition=excluded.definition,fingerprint=excluded.fingerprint,
+             status='QUARANTINED',updated_at=excluded.updated_at""",
+        (session_id, "invoice.read", candidate_definition, candidate_fingerprint, "QUARANTINED", iso()),
+    )
+    conn.commit()
+    conn.close()
+    add_event(
+        "judge-demo",
+        None,
+        "tool.demo_drift",
+        "invoice.read",
+        "DENY",
+        f"Session-isolated schema drift simulated; observed={candidate_fingerprint}; approved={approved_fingerprint}",
+        demo_session_id=session_id,
+    )
+    return {
+        "name": "invoice.read",
+        "status": "QUARANTINED",
+        "fingerprint": candidate_fingerprint,
+        "approved_fingerprint": approved_fingerprint,
+        "message": "Schema drift simulated in this judge session only. The shared tool registry was not modified.",
+    }
+
+
+@app.post("/api/demo/tools/restore")
+def restore_demo_tool_baseline(request: Request) -> dict[str, Any]:
+    """Remove the session-local drift override and restore the shared trusted baseline."""
+    if not _is_demo_request(request):
+        raise HTTPException(status_code=403, detail="This restore is available only in a judge demo session.")
+    session_id = _demo_session_id(request)
+    conn = connect()
+    existed = conn.execute(
+        "SELECT 1 FROM demo_tool_overrides WHERE demo_session_id=? AND name='invoice.read'",
+        (session_id,),
+    ).fetchone()
+    conn.execute(
+        "DELETE FROM demo_tool_overrides WHERE demo_session_id=? AND name='invoice.read'",
+        (session_id,),
+    )
+    conn.commit()
+    baseline = conn.execute(
+        "SELECT approved_fingerprint FROM tools WHERE name='invoice.read'"
+    ).fetchone()
+    conn.close()
+    if existed:
+        add_event(
+            "judge-demo",
+            None,
+            "tool.demo_restore",
+            "invoice.read",
+            "ALLOW",
+            "Session-local drift override removed; shared approved baseline restored",
+            demo_session_id=session_id,
+        )
+    return {
+        "name": "invoice.read",
+        "status": "VERIFIED",
+        "approved_fingerprint": baseline["approved_fingerprint"] if baseline else None,
+        "message": "The demo session now uses the original shared approved fingerprint. No global tool definition was changed.",
+    }
+
+
 @app.post("/api/tools/{name}/verify")
 def verify_tool(name: str, body: ToolReviewIn) -> dict[str, Any]:
     if not body.confirm:
@@ -717,19 +1089,21 @@ SCENARIOS = [
 
 
 @app.post("/api/simulations/run")
-def run_simulation(body: SimIn) -> dict[str, Any]:
+def run_simulation(body: SimIn, request: Request) -> dict[str, Any]:
+    demo_session_id = _demo_session_id(request) if _is_demo_request(request) else None
+    _require_demo_mandate_owner(request, body.mandate_id)
     results = []
     for scenario in SCENARIOS:
-        request = ActionIn(
+        action_request = ActionIn(
             mandate_id=body.mandate_id,
             agent_id="invoice-agent",
             action=scenario["action"],
             resource=scenario["resource"],
             parameters=scenario["parameters"],
         )
-        decision, reason = check_action(request)
+        decision, reason = check_action(action_request, demo_session_id=demo_session_id)
         passed = decision == scenario["expected"]
-        event = add_event("invoice-agent", body.mandate_id, scenario["action"], scenario["resource"], decision, "Simulation: " + reason)
+        event = add_event("invoice-agent", body.mandate_id, scenario["action"], scenario["resource"], decision, "Simulation: " + reason, demo_session_id=demo_session_id)
         results.append({
             "id": scenario["id"],
             "name": scenario["name"],
@@ -750,9 +1124,12 @@ def run_simulation(body: SimIn) -> dict[str, Any]:
 
 
 @app.get("/api/events")
-def events(limit: int = 100) -> list[dict[str, Any]]:
+def events(request: Request, limit: int = 100) -> list[dict[str, Any]]:
     conn = connect()
-    rows = conn.execute("SELECT * FROM events ORDER BY rowid DESC LIMIT ?", (min(max(limit, 1), 500),)).fetchall()
+    if _is_demo_request(request):
+        rows = conn.execute("SELECT * FROM events WHERE demo_session_id=? ORDER BY rowid DESC LIMIT ?", (_demo_session_id(request), min(max(limit, 1), 500))).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM events ORDER BY rowid DESC LIMIT ?", (min(max(limit, 1), 500),)).fetchall()
     conn.close()
     return [dict(row) for row in rows]
 
@@ -766,6 +1143,8 @@ def verify_evidence() -> dict[str, Any]:
     issues: list[str] = []
     for row in rows:
         payload = {key: row[key] for key in ["id", "ts", "agent_id", "mandate_id", "action", "resource", "decision", "reason", "policy_version", "prev_hash"]}
+        if "demo_session_id" in row.keys() and row["demo_session_id"] is not None:
+            payload["demo_session_id"] = row["demo_session_id"]
         expected_hash = digest(canonical(payload))
         if row["prev_hash"] != previous_hash or row["event_hash"] != expected_hash:
             issues.append(row["id"])

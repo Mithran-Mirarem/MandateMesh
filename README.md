@@ -134,3 +134,11 @@ This repository was authored with assistance from ChatGPT (OpenAI) for code draf
 - Charan S — 30%: frontend experience, simulation interface, tool integrity views, integration testing and demo preparation.
 
 Update this declaration if actual work allocation changes; keep commits and task records as evidence of contributions.
+
+
+## Public Judge Demo Mode (v1.3)
+
+Judges can click **Enter Judge Demo** on the public console. The API issues a 30-minute, restricted synthetic-data session; the master API token is never sent to the browser. Demo sessions can create and approve only their own synthetic invoice mandates, run controlled simulations and inspect evidence. They cannot modify Tool DNA, use unlisted resources, or access administrator-only operations. See [docs/JUDGE_DEMO_MODE_v1.3.md](docs/JUDGE_DEMO_MODE_v1.3.md) for restrictions, deployment settings and storage limitations.
+
+
+See [v1.3 Judge Demo Mode Test Report](docs/TEST_REPORT_v1.3.md) for new session restrictions and regression coverage.

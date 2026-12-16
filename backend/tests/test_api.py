@@ -327,3 +327,252 @@ def test_cors_preflight_allows_authorization_header(client):
     )
     assert response.status_code == 200
     assert response.headers.get("access-control-allow-origin") == "http://localhost:5173"
+
+
+def create_judge_demo_session(client):
+    response = client.post("/api/demo/session")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["session_type"] == "judge_demo"
+    assert data["token_type"] == "Bearer"
+    assert data["expires_in"] == main.DEMO_SESSION_TTL_SECONDS
+    assert len(data["access_token"]) >= 40
+    return data, {"Authorization": f"Bearer {data['access_token']}"}
+
+
+def create_demo_owned_mandate(client, headers):
+    compiled = client.post(
+        "/api/mandates/compile",
+        headers=headers,
+        json={
+            "task": "Read supplier invoices and prepare an invoice report. Do not make payments.",
+            "agent_id": "invoice-agent",
+            "resource_scope": ["supplier:ACME-001"],
+            "ttl_hours": 2,
+        },
+    )
+    assert compiled.status_code == 200, compiled.text
+    mandate_id = compiled.json()["id"]
+    approved = client.post(
+        f"/api/mandates/{mandate_id}/approve",
+        headers=headers,
+        json={"approved": True},
+    )
+    assert approved.status_code == 200, approved.text
+    return mandate_id
+
+
+def test_public_judge_session_issues_short_lived_token_without_master_token(client, monkeypatch):
+    monkeypatch.setattr(main, "API_TOKEN", "master-api-token-never-return-this-value")
+    data, headers = create_judge_demo_session(client)
+    assert data["access_token"] != main.API_TOKEN
+    assert main.API_TOKEN not in json.dumps(data)
+    assert "master" not in data
+    assert client.get("/api/overview", headers=headers).status_code == 200
+
+
+def test_judge_demo_allowlist_blocks_privileged_tool_management(client):
+    _, headers = create_judge_demo_session(client)
+    assert client.get("/api/tools", headers=headers).status_code == 200
+    denied_register = client.post(
+        "/api/tools/register",
+        headers=headers,
+        json={
+            "name": "judge.custom",
+            "description": "Must not be registered by a public judge session",
+            "input_schema": {"type": "object", "properties": {}},
+        },
+    )
+    assert denied_register.status_code == 403
+    denied_review = client.post(
+        "/api/tools/invoice.read/verify",
+        headers=headers,
+        json={"expected_fingerprint": "0" * 64, "reviewer": "Judge", "confirm": True},
+    )
+    assert denied_review.status_code == 403
+
+
+def test_judge_demo_mandates_are_scoped_to_session_and_synthetic_resource(client):
+    first_data, first_headers = create_judge_demo_session(client)
+    second_data, second_headers = create_judge_demo_session(client)
+    mandate_id = create_demo_owned_mandate(client, first_headers)
+
+    first_list = client.get("/api/mandates", headers=first_headers).json()
+    second_list = client.get("/api/mandates", headers=second_headers).json()
+    assert any(item["id"] == mandate_id for item in first_list)
+    assert all(item["id"] != mandate_id for item in second_list)
+
+    cross_session_approval = client.post(
+        f"/api/mandates/{mandate_id}/approve",
+        headers=second_headers,
+        json={"approved": True},
+    )
+    assert cross_session_approval.status_code == 404
+
+
+def test_judge_demo_rejects_agent_resource_and_long_ttl_escalation(client):
+    _, headers = create_judge_demo_session(client)
+    base_payload = {
+        "task": "Read supplier invoices and prepare an invoice report.",
+        "agent_id": "invoice-agent",
+        "resource_scope": ["supplier:ACME-001"],
+        "ttl_hours": 2,
+    }
+    for changes in (
+        {"agent_id": "administrator"},
+        {"resource_scope": ["supplier:*"]},
+        {"resource_scope": ["supplier:OTHER-999"]},
+        {"ttl_hours": 8},
+    ):
+        response = client.post(
+            "/api/mandates/compile",
+            headers=headers,
+            json={**base_payload, **changes},
+        )
+        assert response.status_code == 403
+
+
+def test_judge_demo_runtime_uses_owned_mandate_and_only_synthetic_inputs(client):
+    _, headers = create_judge_demo_session(client)
+    mandate_id = create_demo_owned_mandate(client, headers)
+    allowed = client.post(
+        "/api/actions/evaluate",
+        headers=headers,
+        json={
+            "mandate_id": mandate_id,
+            "agent_id": "invoice-agent",
+            "action": "invoice.read",
+            "resource": "supplier:ACME-001",
+            "parameters": {"invoice_id": "INV-1042", "untrusted_extra": "ignored"},
+        },
+    )
+    assert allowed.status_code == 200
+    assert allowed.json()["decision"] == "ALLOW"
+    assert allowed.json()["execution_result"]["invoice"]["invoice_id"] == "INV-1042"
+
+    for overrides in (
+        {"agent_id": "other-agent"},
+        {"resource": "supplier:UNLISTED-999"},
+        {"action": "unknown.external.operation"},
+    ):
+        payload = {
+            "mandate_id": mandate_id,
+            "agent_id": "invoice-agent",
+            "action": "invoice.read",
+            "resource": "supplier:ACME-001",
+            "parameters": {},
+            **overrides,
+        }
+        response = client.post("/api/actions/evaluate", headers=headers, json=payload)
+        assert response.status_code == 403
+
+
+def test_judge_demo_session_expiry_and_revocation_are_enforced(client):
+    data, headers = create_judge_demo_session(client)
+    assert client.get("/api/overview", headers=headers).status_code == 200
+
+    conn = main.connect()
+    conn.execute(
+        "UPDATE demo_sessions SET expires_at=? WHERE id=?",
+        ((main.now() - main.timedelta(minutes=1)).isoformat(), data["session_id"]),
+    )
+    conn.commit()
+    conn.close()
+    assert client.get("/api/overview", headers=headers).status_code == 401
+
+    data2, headers2 = create_judge_demo_session(client)
+    conn = main.connect()
+    conn.execute(
+        "UPDATE demo_sessions SET revoked_at=? WHERE id=?",
+        (main.iso(), data2["session_id"]),
+    )
+    conn.commit()
+    conn.close()
+    assert client.get("/api/overview", headers=headers2).status_code == 401
+
+
+def test_judge_demo_session_creation_is_rate_limited(client, monkeypatch):
+    monkeypatch.setattr(main, "DEMO_SESSION_RATE_LIMIT", 1)
+    first = client.post("/api/demo/session")
+    second = client.post("/api/demo/session")
+    assert first.status_code == 200
+    assert second.status_code == 429
+
+
+def test_judge_demo_evidence_events_are_session_tagged_and_chain_verifies(client):
+    _, headers = create_judge_demo_session(client)
+    mandate_id = create_demo_owned_mandate(client, headers)
+    client.post(
+        "/api/actions/evaluate",
+        headers=headers,
+        json={
+            "mandate_id": mandate_id,
+            "agent_id": "invoice-agent",
+            "action": "payment.initiate",
+            "resource": "supplier:ACME-001",
+        },
+    )
+    visible_events = client.get("/api/events", headers=headers).json()
+    assert visible_events
+    assert all(event["demo_session_id"] for event in visible_events)
+    assert client.get("/api/evidence/verify", headers=headers).json()["valid"] is True
+
+
+def test_judge_demo_tool_drift_is_session_isolated_and_runtime_enforced(client):
+    _, first_headers = create_judge_demo_session(client)
+    _, second_headers = create_judge_demo_session(client)
+    first_mandate = create_demo_owned_mandate(client, first_headers)
+    second_mandate = create_demo_owned_mandate(client, second_headers)
+
+    drift = client.post("/api/demo/tools/simulate-drift", headers=first_headers)
+    assert drift.status_code == 200
+    assert drift.json()["status"] == "QUARANTINED"
+    assert "shared tool registry was not modified" in drift.json()["message"]
+
+    first_tools = {tool["name"]: tool for tool in client.get("/api/tools", headers=first_headers).json()}
+    second_tools = {tool["name"]: tool for tool in client.get("/api/tools", headers=second_headers).json()}
+    assert first_tools["invoice.read"]["status"] == "QUARANTINED"
+    assert second_tools["invoice.read"]["status"] == "VERIFIED"
+
+    first_runtime = client.post(
+        "/api/actions/evaluate",
+        headers=first_headers,
+        json={"mandate_id": first_mandate, "agent_id": "invoice-agent", "action": "invoice.read", "resource": "supplier:ACME-001"},
+    )
+    second_runtime = client.post(
+        "/api/actions/evaluate",
+        headers=second_headers,
+        json={"mandate_id": second_mandate, "agent_id": "invoice-agent", "action": "invoice.read", "resource": "supplier:ACME-001"},
+    )
+    assert first_runtime.json()["decision"] == "DENY"
+    assert first_runtime.json()["executed"] is False
+    assert "quarantined in this judge session" in first_runtime.json()["reason"]
+    assert second_runtime.json()["decision"] == "ALLOW"
+    assert second_runtime.json()["executed"] is True
+
+    restored = client.post("/api/demo/tools/restore", headers=first_headers, json={})
+    assert restored.status_code == 200
+    assert restored.json()["status"] == "VERIFIED"
+    after_restore = {tool["name"]: tool for tool in client.get("/api/tools", headers=first_headers).json()}
+    assert after_restore["invoice.read"]["status"] == "VERIFIED"
+
+    recovered_runtime = client.post(
+        "/api/actions/evaluate",
+        headers=first_headers,
+        json={"mandate_id": first_mandate, "agent_id": "invoice-agent", "action": "invoice.read", "resource": "supplier:ACME-001"},
+    )
+    assert recovered_runtime.json()["decision"] == "ALLOW"
+    assert recovered_runtime.json()["executed"] is True
+
+
+def test_judge_demo_cannot_modify_shared_tool_registry(client):
+    _, headers = create_judge_demo_session(client)
+    before = client.get("/api/tools", headers=headers).json()
+    result = client.post("/api/demo/tools/simulate-drift", headers=headers)
+    assert result.status_code == 200
+    # The normal local/admin view remains unchanged; drift exists only as a session overlay.
+    admin_view = client.get("/api/tools").json()
+    first = next(t for t in admin_view if t["name"] == "invoice.read")
+    assert first["status"] == "VERIFIED"
+    assert first["fingerprint"] == first["approved_fingerprint"]
+    assert before[0]["status"] == "VERIFIED"

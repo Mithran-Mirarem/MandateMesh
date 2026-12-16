@@ -31,3 +31,8 @@ Local mode remains open by default and uses localhost CORS origins. To test toke
 - The application executes only deterministic synthetic invoice/report operations. No live payments, banking APIs, supplier systems, or external agent tools are connected.
 - The hash-linked evidence chain detects modification/reordering within the current database, but it is not externally anchored or immutable against a host/database administrator.
 - Keep this deployment limited to synthetic demo data and judge evaluation.
+
+
+## Public Judge Demo Mode (v1.3)
+
+Set `MANDATEMESH_DEMO_MODE=true` on the API service. The public console now obtains a short-lived restricted token by calling `POST /api/demo/session`; do not expose `MANDATEMESH_API_TOKEN` to browser code. The session endpoint is public by design and rate-limited. Demo tokens are restricted by middleware to the judge-demo route allowlist and synthetic invoice workflow. Review `docs/JUDGE_DEMO_MODE_v1.3.md` before sharing the public URL.

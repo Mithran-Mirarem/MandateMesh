@@ -18,6 +18,8 @@ services:
         generateValue: true
       - key: MANDATEMESH_API_TOKEN
         generateValue: true
+      - key: MANDATEMESH_DEMO_MODE
+        value: "true"
       - key: MANDATEMESH_ALLOWED_ORIGINS
         value: https://mandatemesh-console.onrender.com
 

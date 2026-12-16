@@ -84,6 +84,10 @@ The frontend expects the API at `http://127.0.0.1:8000`. To change it, create `f
 
 Use the current v1.3 public Judge Demo flow and the timed walkthrough in [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md). It covers one-click session entry, mandate compilation and approval, Red Team scenarios, runtime allow/deny decisions, session-local Tool DNA drift and restore, and evidence-chain verification.
 
+## Demonstration video
+
+Watch the MandateMesh Round 2 demonstration with spoken explanation: [MandateMesh — Round 2 Demo Video](https://drive.google.com/file/d/1YwzczTK4m5oAoxk9RkOMlXNtQuxlBjnP/view?usp=sharing).
+
 ## API summary
 
 - Public: `GET /api/health`, `POST /api/demo/session`.

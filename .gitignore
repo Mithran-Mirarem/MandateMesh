@@ -1,9 +1,31 @@
+# Python
 .venv/
+**/.venv/
+venv/
 __pycache__/
 .pytest_cache/
 *.py[cod]
-*.db
-.env
+
+# Node
 node_modules/
 dist/
+.vite/
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+
+# IDE and operating system
+.vscode/
+.idea/
 .DS_Store
+Thumbs.db
